@@ -205,6 +205,16 @@ add_cv_object(texture cv_calibration Calibration
   CV/Cpu/Calibration.hpp CV/Cpu/Calibration.cpp)
 add_cv_object(object cv_solve_pnp SolvePnP
   CV/Cpu/SolvePnP.hpp)
+# The calibration solvers live in score-plugin-gfx (Gfx/Calibration), shared
+# with the Threedim structured-light process: score builds only.
+if(TARGET score_plugin_gfx)
+  add_cv_object(object cv_projector_calibration ProjectorCalibration
+    CV/Cpu/ProjectorCalibration.hpp CV/Support/ProjectorModel.hpp)
+  add_cv_object(texture cv_projector_calibration_maps ProjectorCalibrationMaps
+    CV/Cpu/ProjectorCalibrationMaps.hpp CV/Support/ProjectorModel.hpp)
+  add_cv_object(texture cv_plane_fit PlaneFit
+    CV/Cpu/PlaneFit.hpp CV/Support/PlaneFitting.hpp)
+endif()
 
 add_cv_object(object cv_learn Learn
   CV/Cpu/Learn.hpp CV/Cpu/Learn.cpp)
@@ -322,6 +332,7 @@ if(SCORE_ADDON_CV_TESTS AND NOT SCORE_FAST_DEV_BUILD AND TARGET score_plugin_avn
     tests/test_chessboard.cpp
     tests/test_lines.cpp
     tests/test_learn.cpp
+    tests/test_procam.cpp
     # real object sources under test:
     CV/Cpu/Canny.cpp
     CV/Cpu/GaussianBlur.cpp
