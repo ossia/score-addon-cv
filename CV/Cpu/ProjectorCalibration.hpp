@@ -5,6 +5,8 @@
 #include <halp/meta.hpp>
 
 #include <array>
+#include <functional>
+#include <string>
 #include <tuple>
 #include <vector>
 
@@ -14,6 +16,16 @@ enum class ProjectorSolveMethod
 {
   LeastSquares,
   RANSAC
+};
+
+//! What a projector calibration object hands its worker: the solve runs off
+//! the processing thread.
+struct ProjectorSolveJob
+{
+  std::vector<procam::Vec3> X;
+  std::vector<procam::Vec2> x;
+  procam::Options opt;
+  int width{}, height{};
 };
 
 //! Outputs shared by the projector calibration objects.
@@ -50,10 +62,18 @@ struct ProjectorCalibrationOutputs
     halp_meta(name, "Projector pixels");
     std::vector<std::array<float, 2>> value;
   } pixels;
+  halp::val_port<"Error", std::string> error;
 
-  void publish(const procam::Result& r, int width, int height)
+  void publish(const ProjectorSolveJob& job, const procam::Result& r)
   {
-    resolution.value = {float(width), float(height)};
+    world.value.resize(job.X.size());
+    pixels.value.resize(job.x.size());
+    for(std::size_t i = 0; i < job.X.size(); i++)
+      world.value[i] = {float(job.X[i].x()), float(job.X[i].y()), float(job.X[i].z())};
+    for(std::size_t i = 0; i < job.x.size(); i++)
+      pixels.value[i] = {float(job.x[i].x()), float(job.x[i].y())};
+    resolution.value = {float(job.width), float(job.height)};
+    error.value = r.error;
     valid.value = r.ok;
     inliers.value = r.inliers;
     rms.value = float(r.rms);
@@ -116,46 +136,68 @@ struct ProjectorCalibration
 
   ProjectorCalibrationOutputs outputs;
 
+  struct worker
+  {
+    std::function<void(ProjectorSolveJob)> request;
+    static std::function<void(ProjectorCalibration&)> work(ProjectorSolveJob job)
+    {
+      auto r = procam::solve(job.X, job.x, job.opt);
+      return [job = std::move(job), r = std::move(r)](ProjectorCalibration& self) {
+        self.m_busy = false;
+        self.outputs.publish(job, r);
+      };
+    }
+  } worker;
+
   void operator()() noexcept
   {
     const auto& W = inputs.world.value;
     const auto& P = inputs.pixels.value;
-    const auto key = std::make_tuple(
-        W, P, inputs.distortion.value, inputs.method.value, inputs.threshold.value,
+    const auto params = std::make_tuple(
+        inputs.distortion.value, inputs.method.value, inputs.threshold.value,
         inputs.iterations.value, inputs.size.value.x, inputs.size.value.y);
-    if(m_solved && key == m_last)
+    if(!m_solved || params != m_params || W != m_world || P != m_pixels)
+    {
+      m_params = params;
+      m_world = W;
+      m_pixels = P;
+      m_solved = true;
+      m_dirty = true;
+    }
+    if(!m_dirty || m_busy)
       return;
-    m_last = key;
-    m_solved = true;
+    m_dirty = false;
 
-    std::vector<procam::Vec3> X;
-    std::vector<procam::Vec2> x;
-    const std::size_t n = std::min(W.size(), P.size());
-    X.reserve(n);
-    x.reserve(n);
+    ProjectorSolveJob job;
+    const std::size_t n = std::min(m_world.size(), m_pixels.size());
+    job.X.reserve(n);
+    job.x.reserve(n);
     for(std::size_t i = 0; i < n; i++)
     {
-      X.emplace_back(W[i][0], W[i][1], W[i][2]);
-      x.emplace_back(P[i][0], P[i][1]);
+      job.X.emplace_back(m_world[i][0], m_world[i][1], m_world[i][2]);
+      job.x.emplace_back(m_pixels[i][0], m_pixels[i][1]);
     }
-
-    outputs.world.value.assign(W.begin(), W.begin() + n);
-    outputs.pixels.value.assign(P.begin(), P.begin() + n);
-
-    procam::Options opt;
-    opt.distortion = inputs.distortion.value;
-    opt.ransac = inputs.method.value == ProjectorSolveMethod::RANSAC;
-    opt.ransacThreshold = inputs.threshold.value;
-    opt.ransacIterations = inputs.iterations.value;
-    outputs.publish(
-        procam::solve(X, x, opt), inputs.size.value.x, inputs.size.value.y);
+    job.opt.distortion = inputs.distortion.value;
+    job.opt.ransac = inputs.method.value == ProjectorSolveMethod::RANSAC;
+    job.opt.ransacThreshold = inputs.threshold.value;
+    job.opt.ransacIterations = inputs.iterations.value;
+    job.width = inputs.size.value.x;
+    job.height = inputs.size.value.y;
+    if(worker.request)
+    {
+      m_busy = true;
+      worker.request(std::move(job));
+    }
+    else
+      worker::work(std::move(job))(*this);
   }
 
 private:
-  std::tuple<
-      std::vector<std::array<float, 3>>, std::vector<std::array<float, 2>>, bool,
-      ProjectorSolveMethod, float, int, int, int>
-      m_last;
+  std::vector<std::array<float, 3>> m_world;
+  std::vector<std::array<float, 2>> m_pixels;
+  std::tuple<bool, ProjectorSolveMethod, float, int, int, int> m_params;
   bool m_solved{};
+  bool m_dirty{};
+  bool m_busy{};
 };
 }

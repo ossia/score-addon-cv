@@ -10,6 +10,7 @@
 #include <CV/Cpu/ProjectorCalibrationMaps.hpp>
 
 #include <cmath>
+#include <numeric>
 #include <random>
 #include <vector>
 
@@ -73,7 +74,7 @@ void project(
     uint32_t seed)
 {
   std::mt19937 rng(seed);
-  std::normal_distribution<double> g(0., noise);
+  std::normal_distribution<double> g(0., noise > 0. ? noise : 1.);
   for(auto& p : X)
   {
     Eigen::Vector2d px;
@@ -383,6 +384,58 @@ TEST_CASE("PlaneFit: object on a positions texture", "[planefit]")
   CHECK(pl[2] == Approx(n.z()).margin(1e-3));
   CHECK(pl[3] == Approx(2. * n.z()).margin(1e-3));
   CHECK(obj.outputs.inliers.value[0] == w * h);
+
+  obj.inputs.samples.value = 2000;
+  obj.inputs.fit.value = halp::impulse_type{};
+  obj();
+  REQUIRE(obj.outputs.inliers.value.size() == 1);
+  CHECK(obj.outputs.inliers.value[0] == 2000);
+}
+
+TEST_CASE("Procam: the solve runs on the worker, one at a time", "[procam]")
+{
+  const auto gt = groundTruth();
+  std::vector<Eigen::Vector3d> X;
+  std::vector<Eigen::Vector2d> x;
+  project(gt, cornerPoints(80, 8), X, x, 0., 0);
+
+  ProjectorCalibration obj;
+  for(std::size_t i = 0; i < X.size(); i++)
+  {
+    obj.inputs.world.value.push_back({float(X[i].x()), float(X[i].y()), float(X[i].z())});
+    obj.inputs.pixels.value.push_back({float(x[i].x()), float(x[i].y())});
+  }
+  std::vector<ProjectorSolveJob> jobs;
+  obj.worker.request = [&](ProjectorSolveJob j) { jobs.push_back(std::move(j)); };
+
+  obj();
+  REQUIRE(jobs.size() == 1);
+  CHECK(!obj.outputs.valid.value);
+  obj();
+  CHECK(jobs.size() == 1);
+
+  obj.inputs.pixels.value[0][0] += 0.5f;
+  obj();
+  CHECK(jobs.size() == 1);
+
+  ProjectorCalibration::worker::work(std::move(jobs[0]))(obj);
+  CHECK(obj.outputs.valid.value);
+  CHECK(obj.outputs.error.value.empty());
+  CHECK(obj.outputs.intrinsics.value[0] == Approx(gt.fx).epsilon(1e-3));
+  obj();
+  REQUIRE(jobs.size() == 2);
+  CHECK(jobs[1].x[0].x() == Approx(x[0].x() + 0.5).margin(1e-3));
+  obj();
+  CHECK(jobs.size() == 2);
+
+  ProjectorCalibration::worker::work(std::move(jobs[1]))(obj);
+  obj.inputs.world.value.resize(3);
+  obj.inputs.pixels.value.resize(3);
+  obj();
+  REQUIRE(jobs.size() == 3);
+  ProjectorCalibration::worker::work(std::move(jobs[2]))(obj);
+  CHECK(!obj.outputs.valid.value);
+  CHECK(!obj.outputs.error.value.empty());
 }
 
 TEST_CASE("Procam pose only: exact, noisy, outliers, coplanar", "[procam][pose]")

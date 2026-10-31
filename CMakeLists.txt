@@ -332,7 +332,6 @@ if(SCORE_ADDON_CV_TESTS AND NOT SCORE_FAST_DEV_BUILD AND TARGET score_plugin_avn
     tests/test_chessboard.cpp
     tests/test_lines.cpp
     tests/test_learn.cpp
-    tests/test_procam.cpp
     # real object sources under test:
     CV/Cpu/Canny.cpp
     CV/Cpu/GaussianBlur.cpp
@@ -371,6 +370,7 @@ if(SCORE_ADDON_CV_TESTS AND NOT SCORE_FAST_DEV_BUILD AND TARGET score_plugin_avn
     target_link_libraries(score_addon_cv_tests PRIVATE score_plugin_avnd)
   endif()
   if(TARGET score_plugin_gfx)
+    target_sources(score_addon_cv_tests PRIVATE tests/test_procam.cpp)
     target_link_libraries(score_addon_cv_tests PRIVATE score_plugin_gfx)
   endif()
   if(TARGET fmt::fmt)

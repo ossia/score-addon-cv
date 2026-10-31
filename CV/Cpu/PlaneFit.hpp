@@ -7,6 +7,7 @@
 #include <halp/texture.hpp>
 
 #include <array>
+#include <functional>
 #include <vector>
 
 namespace cv
@@ -25,13 +26,16 @@ struct PlaneFit
       description,
       "Up to N planes (n.xyz, d), n . p + d = 0, from a positions texture (RGBA32F, xyz "
       "in the camera frame, w = valid) moved to world by World from camera, or from a "
-      "point list in world coordinates. Sequential RANSAC with a least-squares refit; "
-      "normals face the camera.");
+      "point list in world coordinates. Sequential RANSAC with a least-squares refit, "
+      "in the background; normals face the camera.");
   halp_meta(uuid, "c3e85b1f-6d24-4a9e-b07c-2f1d8e4a6c95");
 
   struct
   {
-    halp::texture_input<"Positions", halp::rgba32f_texture> positions;
+    struct : halp::texture_input<"Positions", halp::rgba32f_texture>
+    {
+      bool request_readback{};
+    } positions;
     struct
     {
       halp_meta(name, "Points");
@@ -67,55 +71,88 @@ struct PlaneFit
     halp::val_port<"Count", int> count;
   } outputs;
 
+  struct Job
+  {
+    std::vector<Eigen::Vector3d> pts;
+    Eigen::Vector3d viewpoint;
+    planes::Options opt;
+  };
+
+  struct worker
+  {
+    std::function<void(Job)> request;
+    static std::function<void(PlaneFit&)> work(Job job)
+    {
+      return [found = planes::fitPlanes(job.pts, job.viewpoint, job.opt)](PlaneFit& self) {
+        self.m_busy = false;
+        self.publish(found);
+      };
+    }
+  } worker;
+
   void operator()() noexcept
   {
-    if(!inputs.fit && !inputs.continuous)
+    if(inputs.fit)
+      m_pending = true;
+    const bool wanted = m_pending || inputs.continuous;
+    const bool fromList = !inputs.points.value.empty();
+    inputs.positions.request_readback = wanted && !fromList;
+    const auto& t = inputs.positions.texture;
+    if(!wanted || m_busy || (!fromList && !(t.bytes && t.width > 0 && t.height > 0)))
       return;
+    m_pending = false;
 
     const Eigen::Matrix4d M = procam::fromColumnMajor(inputs.world_from_camera.value);
-    std::vector<Eigen::Vector3d> pts;
-    Eigen::Vector3d viewpoint = M.topRightCorner<3, 1>();
+    Job job;
+    job.viewpoint = M.topRightCorner<3, 1>();
 
-    if(!inputs.points.value.empty())
+    if(fromList)
     {
-      pts.reserve(inputs.points.value.size());
+      job.pts.reserve(inputs.points.value.size());
       for(auto& p : inputs.points.value)
-        pts.emplace_back(p[0], p[1], p[2]);
+        job.pts.emplace_back(p[0], p[1], p[2]);
     }
     else
     {
-      const auto& t = inputs.positions.texture;
-      if(t.bytes && t.width > 0 && t.height > 0)
+      const std::size_t n = std::size_t(t.width) * t.height;
+      auto usable = [&](const float* p) {
+        return p[3] > 0.f && p[2] > 0.f && std::isfinite(p[0]) && std::isfinite(p[1])
+               && std::isfinite(p[2]);
+      };
+      std::size_t valid = 0;
+      for(std::size_t i = 0; i < n; i++)
+        if(usable(t.bytes + i * 4))
+          valid++;
+      const std::size_t keep
+          = std::min(valid, std::max<std::size_t>(1, inputs.samples.value));
+      job.pts.reserve(keep);
+      std::size_t k = 0, next = 0;
+      for(std::size_t i = 0; i < n && job.pts.size() < keep; i++)
       {
-        const std::size_t n = std::size_t(t.width) * t.height;
-        std::size_t valid = 0;
-        for(std::size_t i = 0; i < n; i++)
-          if(t.bytes[i * 4 + 3] > 0.f && t.bytes[i * 4 + 2] > 0.f)
-            valid++;
-        const std::size_t want = std::max<std::size_t>(1, inputs.samples.value);
-        const std::size_t stride = std::max<std::size_t>(1, valid / want);
-        std::size_t k = 0;
-        pts.reserve(std::min(valid, want));
-        for(std::size_t i = 0; i < n; i++)
-        {
-          const float* p = t.bytes + i * 4;
-          if(!(p[3] > 0.f && p[2] > 0.f) || !std::isfinite(p[0]) || !std::isfinite(p[1])
-             || !std::isfinite(p[2]))
-            continue;
-          if(k++ % stride)
-            continue;
-          pts.push_back((M * Eigen::Vector4d(p[0], p[1], p[2], 1.)).head<3>());
-        }
+        const float* p = t.bytes + i * 4;
+        if(!usable(p) || k++ != next)
+          continue;
+        job.pts.push_back((M * Eigen::Vector4d(p[0], p[1], p[2], 1.)).head<3>());
+        next = (job.pts.size() * valid) / keep;
       }
     }
 
-    planes::Options opt;
-    opt.maxPlanes = inputs.max_planes.value;
-    opt.threshold = inputs.threshold.value;
-    opt.iterations = inputs.iterations.value;
-    opt.minInliers = inputs.min_inliers.value;
-    const auto found = planes::fitPlanes(pts, viewpoint, opt);
+    job.opt.maxPlanes = inputs.max_planes.value;
+    job.opt.threshold = inputs.threshold.value;
+    job.opt.iterations = inputs.iterations.value;
+    job.opt.minInliers = inputs.min_inliers.value;
+    if(worker.request)
+    {
+      m_busy = true;
+      worker.request(std::move(job));
+    }
+    else
+      worker::work(std::move(job))(*this);
+  }
 
+private:
+  void publish(const std::vector<planes::Plane>& found)
+  {
     outputs.planes.value.clear();
     outputs.inliers.value.clear();
     for(auto& p : found)
@@ -132,5 +169,8 @@ struct PlaneFit
                                                    : std::array<float, 4>{0.f, 0.f, 0.f, 0.f};
     outputs.count.value = int(found.size());
   }
+
+  bool m_pending{};
+  bool m_busy{};
 };
 }
