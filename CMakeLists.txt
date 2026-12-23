@@ -205,6 +205,16 @@ add_cv_object(texture cv_calibration Calibration
   CV/Cpu/Calibration.hpp CV/Cpu/Calibration.cpp)
 add_cv_object(object cv_solve_pnp SolvePnP
   CV/Cpu/SolvePnP.hpp)
+# The calibration solvers live in score-plugin-gfx (Gfx/Calibration), shared
+# with the Threedim structured-light process: score builds only.
+if(TARGET score_plugin_gfx)
+  add_cv_object(object cv_projector_calibration ProjectorCalibration
+    CV/Cpu/ProjectorCalibration.hpp CV/Support/ProjectorModel.hpp)
+  add_cv_object(texture cv_projector_calibration_maps ProjectorCalibrationMaps
+    CV/Cpu/ProjectorCalibrationMaps.hpp CV/Support/ProjectorModel.hpp)
+  add_cv_object(texture cv_plane_fit PlaneFit
+    CV/Cpu/PlaneFit.hpp CV/Support/PlaneFitting.hpp)
+endif()
 
 add_cv_object(object cv_learn Learn
   CV/Cpu/Learn.hpp CV/Cpu/Learn.cpp)
@@ -360,6 +370,7 @@ if(SCORE_ADDON_CV_TESTS AND NOT SCORE_FAST_DEV_BUILD AND TARGET score_plugin_avn
     target_link_libraries(score_addon_cv_tests PRIVATE score_plugin_avnd)
   endif()
   if(TARGET score_plugin_gfx)
+    target_sources(score_addon_cv_tests PRIVATE tests/test_procam.cpp)
     target_link_libraries(score_addon_cv_tests PRIVATE score_plugin_gfx)
   endif()
   if(TARGET fmt::fmt)
